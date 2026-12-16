@@ -1,22 +1,22 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <U8g2lib.h>
+#include <hd44780.h>
+#include <hd44780ioClass/hd44780_I2Cexp.h>
 
-// OLED SSD1306
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(
-    U8G2_R0,
-    U8X8_PIN_NONE,
-    9,
-    8
-);
+// LCD I2C
+hd44780_I2Cexp lcd;
+bool lcdReady = false;
 
 // Pin
-#define MIC_PIN       4
-#define LED_RED       10
-#define LED_YELLOW    11
-#define LED_GREEN     12
-#define BUZZER_PIN    15
-#define BUTTON_PIN    16
+#define MIC_PIN       34
+#define LED_RED       25
+#define LED_YELLOW    26
+#define LED_GREEN     27
+#define BUZZER_PIN    32
+#define BUTTON_PIN    33
+
+#define SDA_PIN       21
+#define SCL_PIN       22
 
 // Threshold LOW, MEDIUM, HIGH
 const int thresholds[] = {30, 20, 10};
@@ -59,6 +59,42 @@ void updateLED(NoiseStatus status) {
     digitalWrite(LED_GREEN, status == NORMAL);
     digitalWrite(LED_YELLOW, status == WARNING);
     digitalWrite(LED_RED, status == ALERT);
+}
+
+// Menampilkan data LCD
+void updateLCD(DisplayData data) {
+    char line1[17] = "";
+    char line2[17] = "";
+
+    snprintf(
+        line1,
+        sizeof(line1),
+        "L:%d S:%s",
+        data.noiseLevel,
+        sensitivityName[data.sensitivity]
+    );
+
+    switch (data.status) {
+        case NORMAL:
+            snprintf(line2, sizeof(line2), "STATUS: NORMAL");
+            break;
+
+        case WARNING:
+            snprintf(line2, sizeof(line2), "STATUS: WARNING");
+            break;
+
+        case ALERT:
+            snprintf(line2, sizeof(line2), "STATUS: ALERT!");
+            break;
+    }
+
+    lcd.setCursor(0, 0);
+    lcd.print(line1);
+    lcd.print("                ");
+
+    lcd.setCursor(0, 1);
+    lcd.print(line2);
+    lcd.print("                ");
 }
 
 // TASK 1: Membaca sensor
@@ -140,9 +176,11 @@ void processingTask(void *parameter) {
                 case NORMAL:
                     Serial.print("NORMAL");
                     break;
+
                 case WARNING:
                     Serial.print("WARNING");
                     break;
+
                 case ALERT:
                     Serial.print("ALERT");
                     break;
@@ -174,82 +212,21 @@ void processingTask(void *parameter) {
             buzzerState = false;
             nextBeep = now;
         }
+
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
 
-// TASK 3: OLED
+// TASK 3: LCD
 void displayTask(void *parameter) {
     DisplayData data = {0, 2, NORMAL};
 
-    char noiseText[24];
-    char sensitivityText[24];
-
-    Serial.println("Display Task Started");
-
-    // Inisialisasi OLED
-    display.begin();
-    display.setPowerSave(0);
-    display.setContrast(255);
-
-    // Pengujian tampilan awal, mengikuti OLED recovery test
-    for (int i = 0; i < 5; i++) {
-        display.setPowerSave(0);
-        display.clearBuffer();
-        display.drawFrame(0, 0, 128, 64);
-        display.setFont(u8g2_font_6x12_tf);
-
-        display.drawStr(8, 16, "NOISE MONITOR");
-        display.drawStr(8, 32, "OLED RECOVERY");
-        display.drawStr(8, 48, "SYSTEM READY");
-
-        display.sendBuffer();
-
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-
-    Serial.println("OLED startup display completed");
-
     while (true) {
-        xQueueReceive(displayQueue, &data, DISPLAY_INTERVAL);
-
-        display.setPowerSave(0);
-        display.clearBuffer();
-        display.drawFrame(0, 0, 128, 64);
-        display.setFont(u8g2_font_6x12_tf);
-
-        display.drawStr(8, 13, "NOISE MONITOR");
-
-        snprintf(
-            noiseText,
-            sizeof(noiseText),
-            "Level: %d",
-            data.noiseLevel
-        );
-        display.drawStr(8, 28, noiseText);
-
-        display.drawStr(8, 42, "Status:");
-
-        switch (data.status) {
-            case NORMAL:
-                display.drawStr(55, 42, "NORMAL");
-                break;
-            case WARNING:
-                display.drawStr(55, 42, "WARNING");
-                break;
-            case ALERT:
-                display.drawStr(55, 42, "ALERT!");
-                break;
+        if (xQueueReceive(displayQueue, &data, DISPLAY_INTERVAL) == pdPASS) {
+            if (lcdReady) {
+                updateLCD(data);
+            }
         }
-
-        snprintf(
-            sensitivityText,
-            sizeof(sensitivityText),
-            "Sensitivity: %s",
-            sensitivityName[data.sensitivity]
-        );
-
-        display.drawStr(8, 57, sensitivityText);
-        display.sendBuffer();
     }
 }
 
@@ -314,10 +291,27 @@ void setup() {
     updateLED(NORMAL);
     digitalWrite(BUZZER_PIN, LOW);
 
-    // I2C
-    Wire.begin(8, 9);
+    // I2C dan LCD
+    Wire.begin(SDA_PIN, SCL_PIN);
     Wire.setClock(100000);
-    delay(500);
+
+    int lcdStatus = lcd.begin(16, 2);
+
+    if (lcdStatus == 0) {
+        lcdReady = true;
+
+        lcd.backlight();
+        lcd.clear();
+
+        lcd.setCursor(0, 0);
+        lcd.print("NOISE MONITOR");
+
+        lcd.setCursor(0, 1);
+        lcd.print("SYSTEM READY");
+    }
+    else {
+        Serial.println("LCD initialization failed!");
+    }
 
     // Queue
     sensorQueue = xQueueCreate(1, sizeof(SensorData));
