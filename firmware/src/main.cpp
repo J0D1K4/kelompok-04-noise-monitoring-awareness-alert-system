@@ -1,7 +1,19 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include "secrets.h"
+
 #include <hd44780.h>
 #include <hd44780ioClass/hd44780_I2Cexp.h>
+
+// MQTT
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
+const char *MQTT_TOPIC_MONITOR = "noise/monitor";
+const char *MQTT_TOPIC_CONTROL = "noise/control";
 
 // LCD I2C
 hd44780_I2Cexp lcd;
@@ -45,10 +57,20 @@ struct DisplayData {
     NoiseStatus status;
 };
 
+struct MQTTData {
+    int noiseLevel;
+    int sensitivity;
+    NoiseStatus status;
+    bool buzzerEnabled;
+};
+
 // Queue
 QueueHandle_t sensorQueue;
 QueueHandle_t displayQueue;
 QueueHandle_t sensitivityQueue;
+QueueHandle_t buttonSyncQueue;
+QueueHandle_t buzzerQueue;
+QueueHandle_t mqttDataQueue;
 
 const char *sensitivityName[] = {
     "", "LOW", "MEDIUM", "HIGH"
@@ -97,6 +119,89 @@ void updateLCD(DisplayData data) {
     lcd.print("                ");
 }
 
+// Menghubungkan ESP32 ke Wi-Fi
+void connectWiFi() {
+    Serial.println("Connecting to Wi-Fi...");
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+    int attempts = 0;
+
+    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+        delay(500);
+        Serial.print(".");
+        attempts++;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println();
+        Serial.println("Wi-Fi Connected!");
+        Serial.print("IP Address: ");
+        Serial.println(WiFi.localIP());
+    }
+    else {
+        Serial.println();
+        Serial.println("Wi-Fi connection failed!");
+    }
+}
+
+// Menerima perintah dari MQTTX
+void mqttCallback(char *topic, byte *payload, unsigned int length) {
+    if (strcmp(topic, MQTT_TOPIC_CONTROL) != 0) {
+        return;
+    }
+
+    JsonDocument doc;
+
+    DeserializationError error = deserializeJson(
+        doc,
+        payload,
+        length
+    );
+
+    if (error) {
+        Serial.println("Invalid MQTT command!");
+        return;
+    }
+
+    const char *command = doc["command"] | "";
+
+    if (strcmp(command, "sensitivity") == 0) {
+        const char *value = doc["value"] | "";
+
+        int newSensitivity = 0;
+
+        if (strcmp(value, "LOW") == 0) {
+            newSensitivity = 1;
+        }
+        else if (strcmp(value, "MEDIUM") == 0) {
+            newSensitivity = 2;
+        }
+        else if (strcmp(value, "HIGH") == 0) {
+            newSensitivity = 3;
+        }
+
+        if (newSensitivity >= 1 && newSensitivity <= 3) {
+            xQueueOverwrite(sensitivityQueue, &newSensitivity);
+            xQueueOverwrite(buttonSyncQueue, &newSensitivity);
+
+            Serial.print("MQTT Sensitivity: ");
+            Serial.println(sensitivityName[newSensitivity]);
+        }
+    }
+    else if (strcmp(command, "buzzer") == 0) {
+        if (doc["value"].is<bool>()) {
+            bool enabled = doc["value"].as<bool>();
+
+            xQueueOverwrite(buzzerQueue, &enabled);
+
+            Serial.print("MQTT Buzzer: ");
+            Serial.println(enabled ? "ON" : "OFF");
+        }
+    }
+}
+
 // TASK 1: Membaca sensor
 void sensorTask(void *parameter) {
     SensorData data;
@@ -129,16 +234,28 @@ void processingTask(void *parameter) {
     NoiseStatus currentStatus = NORMAL;
     int currentSensitivity = 2;
 
+    bool buzzerEnabled = true;
     bool buzzerState = false;
+
     uint32_t nextBeep = 0;
     uint32_t buzzerOffTime = 0;
 
     while (true) {
         int newSensitivity;
+        bool newBuzzerState;
 
         if (xQueueReceive(sensitivityQueue, &newSensitivity, 0) == pdPASS) {
             if (newSensitivity >= 1 && newSensitivity <= 3) {
                 currentSensitivity = newSensitivity;
+            }
+        }
+
+        if (xQueueReceive(buzzerQueue, &newBuzzerState, 0) == pdPASS) {
+            buzzerEnabled = newBuzzerState;
+
+            if (!buzzerEnabled) {
+                digitalWrite(BUZZER_PIN, LOW);
+                buzzerState = false;
             }
         }
 
@@ -167,6 +284,16 @@ void processingTask(void *parameter) {
 
             xQueueOverwrite(displayQueue, &displayData);
 
+            // Data untuk MQTT
+            MQTTData mqttData;
+
+            mqttData.noiseLevel = level;
+            mqttData.sensitivity = currentSensitivity;
+            mqttData.status = currentStatus;
+            mqttData.buzzerEnabled = buzzerEnabled;
+
+            xQueueOverwrite(mqttDataQueue, &mqttData);
+
             // Serial Monitor
             Serial.print("Noise Level: ");
             Serial.print(level);
@@ -193,7 +320,7 @@ void processingTask(void *parameter) {
         // Buzzer non-blocking
         uint32_t now = millis();
 
-        if (currentStatus == ALERT) {
+        if (buzzerEnabled && currentStatus == ALERT) {
             if (!buzzerState && (int32_t)(now - nextBeep) >= 0) {
                 digitalWrite(BUZZER_PIN, HIGH);
 
@@ -239,6 +366,13 @@ void buttonTask(void *parameter) {
     int buttonSensitivity = 2;
 
     while (true) {
+        // Sinkronisasi jika sensitivitas diubah melalui MQTT
+        int syncedSensitivity;
+
+        if (xQueueReceive(buttonSyncQueue, &syncedSensitivity, 0) == pdPASS) {
+            buttonSensitivity = syncedSensitivity;
+        }
+
         bool reading = digitalRead(BUTTON_PIN);
 
         if (reading != lastReading) {
@@ -272,6 +406,82 @@ void buttonTask(void *parameter) {
     }
 }
 
+// TASK 5: MQTT
+void mqttTask(void *parameter) {
+    MQTTData mqttData = {0, 2, NORMAL, true};
+
+    uint32_t lastPublishTime = 0;
+    uint32_t lastWiFiAttempt = 0;
+
+    mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+    mqttClient.setCallback(mqttCallback);
+    mqttClient.setKeepAlive(30);
+    mqttClient.setSocketTimeout(5);
+
+    while (true) {
+        // Memeriksa koneksi Wi-Fi
+        if (WiFi.status() != WL_CONNECTED) {
+            if (millis() - lastWiFiAttempt >= 10000) {
+                lastWiFiAttempt = millis();
+
+                Serial.println("Reconnecting Wi-Fi...");
+                WiFi.reconnect();
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        // Menghubungkan ke MQTT broker
+        if (!mqttClient.connected()) {
+            String clientId = "NoiseMonitor-" + WiFi.macAddress();
+            clientId.replace(":", "");
+
+            Serial.println("Connecting to MQTT broker...");
+
+            if (mqttClient.connect(clientId.c_str())) {
+                Serial.println("MQTT Connected!");
+
+                mqttClient.subscribe(MQTT_TOPIC_CONTROL);
+                Serial.println("Subscribed to noise/control");
+            }
+            else {
+                Serial.print("MQTT connection failed, state: ");
+                Serial.println(mqttClient.state());
+
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                continue;
+            }
+        }
+
+        mqttClient.loop();
+
+        // Mengirim data monitoring setiap 1 detik
+        if (millis() - lastPublishTime >= 1000) {
+            lastPublishTime = millis();
+
+            if (xQueuePeek(mqttDataQueue, &mqttData, 0) == pdPASS) {
+                JsonDocument doc;
+
+                doc["noise_level"] = mqttData.noiseLevel;
+                doc["status"] =
+                    mqttData.status == NORMAL ? "NORMAL" :
+                    mqttData.status == WARNING ? "WARNING" : "ALERT";
+
+                doc["sensitivity"] = sensitivityName[mqttData.sensitivity];
+                doc["buzzer_enabled"] = mqttData.buzzerEnabled;
+
+                char message[200];
+                serializeJson(doc, message, sizeof(message));
+
+                mqttClient.publish(MQTT_TOPIC_MONITOR, message);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
 // SETUP
 void setup() {
     Serial.begin(115200);
@@ -290,6 +500,9 @@ void setup() {
 
     updateLED(NORMAL);
     digitalWrite(BUZZER_PIN, LOW);
+
+    // Koneksi Wi-Fi
+    connectWiFi();
 
     // I2C dan LCD
     Wire.begin(SDA_PIN, SCL_PIN);
@@ -317,10 +530,16 @@ void setup() {
     sensorQueue = xQueueCreate(1, sizeof(SensorData));
     displayQueue = xQueueCreate(1, sizeof(DisplayData));
     sensitivityQueue = xQueueCreate(1, sizeof(int));
+    buttonSyncQueue = xQueueCreate(1, sizeof(int));
+    buzzerQueue = xQueueCreate(1, sizeof(bool));
+    mqttDataQueue = xQueueCreate(1, sizeof(MQTTData));
 
     if (sensorQueue == NULL ||
         displayQueue == NULL ||
-        sensitivityQueue == NULL) {
+        sensitivityQueue == NULL ||
+        buttonSyncQueue == NULL ||
+        buzzerQueue == NULL ||
+        mqttDataQueue == NULL) {
 
         Serial.println("Queue creation failed!");
 
@@ -335,6 +554,9 @@ void setup() {
 
     DisplayData initialDisplayData = {0, 2, NORMAL};
     xQueueOverwrite(displayQueue, &initialDisplayData);
+
+    MQTTData initialMQTTData = {0, 2, NORMAL, true};
+    xQueueOverwrite(mqttDataQueue, &initialMQTTData);
 
     // FreeRTOS tasks
     BaseType_t taskSensor = xTaskCreate(
@@ -353,10 +575,15 @@ void setup() {
         buttonTask, "Button Task", 2048, NULL, 2, NULL
     );
 
+    BaseType_t taskMQTT = xTaskCreate(
+        mqttTask, "MQTT Task", 6144, NULL, 1, NULL
+    );
+
     if (taskSensor != pdPASS ||
         taskProcessing != pdPASS ||
         taskDisplay != pdPASS ||
-        taskButton != pdPASS) {
+        taskButton != pdPASS ||
+        taskMQTT != pdPASS) {
 
         Serial.println("Task creation failed!");
 
