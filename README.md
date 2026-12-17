@@ -105,14 +105,12 @@ File `secrets.h` tidak disertakan dalam repository karena berisi informasi krede
 ```cpp
 #pragma once
 
-#define WIFI_SSID "nama_wifi"
-#define WIFI_PASSWORD "password_wifi"
+#define WIFI_SSID "Jo.D.K"
+#define WIFI_PASSWORD "12345678"
 
-#define MQTT_BROKER "alamat_broker"
+#define MQTT_BROKER "broker.emqx.io"
 #define MQTT_PORT 1883
 ```
-
-Sesuaikan alamat broker dan port dengan layanan MQTT yang digunakan. Jangan mengunggah kredensial pribadi ke repository publik.
 
 ## 9. Testing and Results
 
